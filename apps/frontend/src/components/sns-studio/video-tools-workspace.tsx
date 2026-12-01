@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { lazy, Suspense, useState } from 'react';
 import useSWR from 'swr';
 import type { CommonPublishPrefill } from './common-publisher';
 import { VideoInputPicker, VideoInput } from './video-input-picker';
 import { validateGenerationInput, generationModels } from '@gitroom/helpers/video-generation/contract';
+
+const AccountReelWorkspace = lazy(() => import('./account-reel-workspace').then(module => ({ default: module.AccountReelWorkspace })));
 
 const card = 'rounded-xl border border-blockSeparator bg-newBgColorInner p-5';
 const field =
@@ -17,6 +19,7 @@ const dangerButton =
   'rounded-lg bg-red-600/80 px-4 py-2 font-semibold text-white hover:bg-red-600 disabled:opacity-50 transition';
 
 export type SubTool =
+  | 'account-reels'
   | 'ai-generation'
   | 'ai-re-edit'
   | 'reference-analysis'
@@ -367,6 +370,15 @@ export const VideoToolsWorkspace: React.FC<VideoToolsWorkspaceProps> = ({
       <fieldset disabled={inputsPending} className="flex flex-wrap gap-2 border-b border-blockSeparator pb-3">
         <button
           type="button"
+          onClick={() => setSubTool('account-reels')}
+          className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${
+            subTool === 'account-reels' ? 'bg-[#5145ff] text-white' : 'text-textItemBlur hover:bg-boxFocused'
+          }`}
+        >
+          アカウント別リール
+        </button>
+        <button
+          type="button"
           onClick={() => setSubTool('ai-generation')}
           className={`rounded-lg px-3 py-2 text-sm font-semibold transition ${
             subTool === 'ai-generation' ? 'bg-[#5145ff] text-white' : 'text-textItemBlur hover:bg-boxFocused'
@@ -411,6 +423,11 @@ export const VideoToolsWorkspace: React.FC<VideoToolsWorkspaceProps> = ({
           📐 保存済みテンプレート
         </button>
       </fieldset>
+      {subTool === 'account-reels' && (
+        <Suspense fallback={<p role="status">リール編集を読み込み中…</p>}>
+          <AccountReelWorkspace organizationId={organizationId} request={request} onNavigateToPublish={onNavigateToPublish} />
+        </Suspense>
+      )}
 
       {/* ステータスメッセージ */}
       {statusMessage && (

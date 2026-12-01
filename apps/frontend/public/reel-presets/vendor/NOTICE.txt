@@ -1,0 +1,1 @@
+Mediabunny 1.66.5. Unmodified browser distribution from https://github.com/Vanilagy/mediabunny . Licensed under MPL-2.0 (see MPL-2.0.txt).
