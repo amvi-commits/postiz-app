@@ -3,7 +3,7 @@ import argparse
 import contextlib
 import difflib
 import hashlib
-import http.client
+from http.client import HTTPConnection, HTTPException
 import io
 import json
 from pathlib import PurePosixPath
@@ -196,8 +196,8 @@ def helper(container, script, action, arg=None, stdin=None):
     return json.loads(docker(*args, data=None if stdin is None else json.dumps(stdin).encode()))
 
 
-def http(port, route):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=12)
+def get_gateway_response(port, route):
+    conn = HTTPConnection('127.0.0.1', port, timeout=12)
     try:
         conn.request('GET',route,headers={'Host':f'localhost:{port}','Accept-Encoding':'identity'})
         r = conn.getresponse()
@@ -208,13 +208,13 @@ def http(port, route):
 def gateway(port, proof=None, attempts=1):
     for i in range(attempts):
         try:
-            status, _ = http(port,'/auth/login')
+            status, _ = get_gateway_response(port,'/auth/login')
             if not 200 <= status < 400: raise RuntimeError('Login returned ' + str(status))
             for item in (proof or {}).get('chunks',[]):
-                status, content = http(port,item['path'])
+                status, content = get_gateway_response(port,item['path'])
                 if status != 200 or digest(content) != item['sha256']: raise RuntimeError('Gateway served a different client build')
             return
-        except (OSError, RuntimeError, http.client.HTTPException):
+        except (OSError, RuntimeError, HTTPException):
             if i+1 == attempts: raise
             time.sleep(2)
 
@@ -303,6 +303,6 @@ if __name__ == '__main__':
     try:
         note('1/4 Checking the running Studio and the pinned release.')
         rollout(args.app,args.port,args.revision,args.rollback)
-    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,http.client.HTTPException) as err:
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,HTTPException) as err:
         print('UPDATE RESULT: '+str(err),file=sys.stderr)
         sys.exit(1)
