@@ -67,6 +67,13 @@ export const SnsStudio = () => {
   const [activeTab, setActiveTab] = useState<Tab>('Dashboard');
   const [activePlatform, setActivePlatform] = useState<Platform>('common');
   const [activeSection, setActiveSection] = useState('Dashboard');
+  const [openReferenceReels, setOpenReferenceReels] = useState(false);
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('tool') !== 'account-reels') return;
+    setOpenReferenceReels(true);
+    setActiveTab('Video Tools');
+    setActiveSection('Video Tools');
+  }, []);
   const activateSection = (platform: Platform, label: string) => {
     const section = platformSections[platform].find((item) => item.label === label);
     if (!section) return;
@@ -838,6 +845,7 @@ export const SnsStudio = () => {
 
       {activeTab === 'Video Tools' && (
         <VideoToolsWorkspace
+          initialSubTool={openReferenceReels ? 'account-reels' : undefined}
           key={user?.orgId}
           organizationId={user?.orgId}
           request={request}
