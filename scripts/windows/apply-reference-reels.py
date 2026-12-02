@@ -31,6 +31,20 @@ DOCKER = ['docker', '--context', 'desktop-linux']
 # The digest covers the sorted relative paths and bytes of all 20 approved frontend files.
 TREE_HASH = 'cb92db622bd7f947897118f976b225f85f8290069740b4ab265c9a0061fbdf59'
 HELPER_HASH = 'b09c6f14235ed196b80461c417ad2ffdb961e94e34bee7456c5b33d747483c49'
+FONT_HASHES = {
+    'src/fonts/jakarta.ts': '2040dd26b0ea8612f10d35ad22b76683045a4adcf473bdacf8763364272c4770',
+    'src/fonts/PlusJakartaSans.ttf': '89b3fb38aa0d275d7a731d0d817a4f1622b316b4d7fbdedcf02ee9099ff68bc8',
+    'src/fonts/PlusJakartaSans-Italic.ttf': '9529eb888668b6a3c6dd75b6341a2fc5263fb6c9e788822e6117c29dd9e8b115',
+    'src/fonts/OFL.txt': '995c7199cab65954f545996326755daee7b63cc6b42b06c13da1f9502ab08a99',
+}
+FONT_LAYOUTS = (
+    'src/app/(app)/layout.tsx',
+    'src/app/(extension)/layout.tsx',
+    'src/app/(provider)/layout.tsx',
+    'src/components/new-layout/layout.component.tsx',
+)
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -74,6 +88,7 @@ def upstream(commit, rel):
 
 def load_release(revision):
     payload = {}
+    fonts = {}
     helper = None
     with tarfile.open(fileobj=io.BytesIO(fetch(f'https://codeload.github.com/{REPO}/tar.gz/{revision}')),mode='r:gz') as tar:
         for member in tar:
@@ -86,10 +101,42 @@ def load_release(revision):
                 name = rel.removeprefix('apps/frontend/')
                 if name.startswith(PUBLIC) or name in (*GLUE, BRIDGE):
                     payload[name] = tar.extractfile(member).read()
+                elif name in FONT_HASHES:
+                    fonts[name] = tar.extractfile(member).read()
     catalog = ''.join(name + ':' + digest(payload[name]) + '\n' for name in sorted(payload))
     if digest(catalog.encode()) != TREE_HASH or helper is None or digest(helper) != HELPER_HASH:
         raise RuntimeError('The downloaded frontend release or updater helper did not match its fingerprint')
-    return payload, helper
+    if {name: digest(contents) for name, contents in fonts.items()} != FONT_HASHES:
+        raise RuntimeError('The bundled frontend fonts did not match their fingerprints')
+    return payload, helper, fonts
+
+
+def builder_font_files(layouts, fonts):
+    """Use the repository's local font for the two historical Jakarta declarations."""
+    output = {}
+    font_import = "import { Plus_Jakarta_Sans } from 'next/font/google';"
+    local_import = "import { jakartaSans } from '@gitroom/frontend/fonts/reference-reel-build/jakarta';"
+    for name, source in layouts.items():
+        linebreak = '\r\n' if '\r\n' in source else '\n'
+        if source.count(font_import) != 1 or source.count('Plus_Jakarta_Sans') != 2:
+            continue
+        for weights in ("'600', '500'", "'600', '500', '700'"):
+            declaration = linebreak.join((
+                'const jakartaSans = Plus_Jakarta_Sans({',
+                f'  weight: [{weights}],',
+                "  style: ['normal', 'italic'],",
+                "  subsets: ['latin'],",
+                '});',
+            ))
+            if source.count(declaration) == 1:
+                output[name] = source.replace(font_import, local_import).replace(declaration, '').encode()
+                break
+    if output:
+        # The local font module emits the actual font bytes into .next/static/media. These
+        # source files belong only to the disposable builder, including its license copy.
+        for name, contents in fonts.items():
+            output['src/fonts/reference-reel-build/' + PurePosixPath(name).name] = contents
+    return output
 
 
 def edits(base, version):
@@ -237,7 +284,7 @@ def rollout(app, port, revision, undo):
         note(json.dumps({'status':result['state'],'release':release_id}))
         return
     gateway(port,attempts=3)
-    payload, code = load_release(revision)
+    payload, code, fonts = load_release(revision)
     put(identity,'/tmp',{tmp_script.split('/')[-1]:code})
     latest = helper(identity,tmp_script,'latest')
     state = helper(identity,tmp_script,'inspect',stdin=list(payload))
@@ -256,15 +303,27 @@ def rollout(app, port, revision, undo):
     env_args = []
     for k,v in state['env'].items(): env_args += ['-e',k+'='+v]
     image = info('{{.Image}}')
-    docker('create','--name',builder,'--network','none','--entrypoint','sh','-e','NEXT_TELEMETRY_DISABLED=1',*env_args,image,'-c','exec sleep infinity')
+    # Custom frontend sources can have other remote build dependencies. The builder has
+    # outbound access on Docker's default bridge and no production mounts or published ports.
+    docker('create','--name',builder,'--network','bridge','--entrypoint','sh','-e','NEXT_TELEMETRY_DISABLED=1',*env_args,image,'-c','exec sleep infinity')
     try:
         docker('start',builder)
         docker('exec',builder,'sh','-c',CLEAN)
         src = ['exec',identity,'sh','-c',SOURCE]
         source_digest = stream(src,['exec','-i',builder,'tar','-xf','-','-C','/app'])
-        put(builder,FRONT,files)
+        read_layouts = (
+            "const fs=require('node:fs'); const files=process.argv.slice(1).filter(f=>fs.existsSync(f));"
+            "console.log(JSON.stringify(Object.fromEntries(files.map(f=>[f,fs.readFileSync(f,'utf8')]))));"
+        )
+        layouts = json.loads(docker('exec','-w',FRONT,builder,'node','-e',read_layouts,*FONT_LAYOUTS))
+        font_files = builder_font_files(layouts, fonts)
+        if font_files:
+            note('    Using bundled Plus Jakarta Sans for the legacy layouts.')
+        put(builder, FRONT, {**files, **font_files})
         put(builder,'/tmp',{'reel-check.cjs':code})
         docker('exec','-w',FRONT,builder,'pnpm','run','build',show=True)
+        if font_files:
+            put(builder, FRONT + '/.next', {'static/media/PlusJakartaSans-OFL.txt': fonts['src/fonts/OFL.txt']})
         proof = helper(builder,'/tmp/reel-check.cjs','candidate')
         if proof['build'] == state['build']: raise RuntimeError('The rebuilt frontend has the same build identity')
         note('3/4 The candidate served both new client bundles. Staging the verified build.')
