@@ -1,17 +1,21 @@
 """Deploy the native account-reels editor to an existing Docker/PM2 SNS Studio frontend."""
 import argparse
 import contextlib
+import csv
 import difflib
 import hashlib
 from http.client import HTTPConnection, HTTPException
 import io
 import json
-from pathlib import PurePosixPath
+import os
+from pathlib import Path, PurePosixPath
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -30,7 +34,8 @@ PUBLIC = 'public/reel-presets/'
 DOCKER = ['docker', '--context', 'desktop-linux']
 # The digest covers the sorted relative paths and bytes of all 20 approved frontend files.
 TREE_HASH = 'cb92db622bd7f947897118f976b225f85f8290069740b4ab265c9a0061fbdf59'
-HELPER_HASH = 'b09c6f14235ed196b80461c417ad2ffdb961e94e34bee7456c5b33d747483c49'
+HELPER_HASH = '28c8f738c297634ffee66a0472ec028aee2756cb7b0cded96a973cfb16358891'
+PREVIOUS_HELPER_HASH = 'b09c6f14235ed196b80461c417ad2ffdb961e94e34bee7456c5b33d747483c49'
 FONT_HASHES = {
     'src/fonts/jakarta.ts': '2040dd26b0ea8612f10d35ad22b76683045a4adcf473bdacf8763364272c4770',
     'src/fonts/PlusJakartaSans.ttf': '89b3fb38aa0d275d7a731d0d817a4f1622b316b4d7fbdedcf02ee9099ff68bc8',
@@ -53,8 +58,9 @@ def note(message):
     print(message, flush=True)
 
 
-def docker(*args, data=None, show=False):
-    process = subprocess.run([*DOCKER, *args], input=data, stdout=None if show else subprocess.PIPE,
+def docker(*args, data=None, show=False, stdin=None, stdout=None):
+    output = stdout if stdout is not None or show else subprocess.PIPE
+    process = subprocess.run([*DOCKER, *args], input=data, stdin=stdin, stdout=output,
                              stderr=None if show else subprocess.PIPE)
     if process.returncode:
         detail = '' if show else process.stderr.decode('utf-8', 'replace').strip()[-1300:]
@@ -211,9 +217,10 @@ tar --sort=name --exclude=node_modules --exclude='.next*' --exclude=dist --exclu
 """
 CLEAN = """set -eu
 cd /app
-mv apps/frontend /tmp/previous-frontend
-mkdir apps/frontend
-if test -e /tmp/previous-frontend/node_modules || test -L /tmp/previous-frontend/node_modules; then mv /tmp/previous-frontend/node_modules apps/frontend/node_modules; fi
+test -f "apps/frontend/.next/$1"
+test -f "$TMPDIR/$1"
+rm -- "apps/frontend/.next/$1" "$TMPDIR/$1"
+find apps/frontend -mindepth 1 -maxdepth 1 ! -name node_modules ! -name .next -exec rm -rf -- {} +
 rm -rf libraries/*/src apps/backend/src
 rm -f .env .env.local .env.production .env.production.local
 """
@@ -266,6 +273,114 @@ def gateway(port, proof=None, attempts=1):
             time.sleep(2)
 
 
+def bind_directory(source, destination, marker):
+    source.mkdir()
+    (source / marker).touch()
+    # --mount uses CSV and Windows paths may contain spaces and commas.
+    argument = io.StringIO()
+    csv.writer(argument, lineterminator='').writerow(['type=bind', 'source=' + str(source.resolve()), 'target=' + destination])
+    return ['--mount', argument.getvalue()]
+
+
+def hash_file(path):
+    with path.open('rb') as file:
+        return hashlib.file_digest(file, 'sha256').hexdigest()
+
+
+def build_candidate(image, env, src, source_hash, files, fonts, code, archive):
+    builder = 'sns-reel-build-' + secrets.token_hex(12)
+    with tempfile.TemporaryDirectory(prefix='sns-reels-') as temporary:
+        work = Path(temporary)
+        free = shutil.disk_usage(work).free / 2**30
+        note(f'2/4 Building in {work} ({free:.1f} GiB free on this drive).')
+        marker = '.' + builder
+        mounts = bind_directory(work/'next', FRONT+'/.next', marker)
+        mounts += bind_directory(work/'temp', '/tmp/sns-reel-work', marker)
+        env_args = ['-e','TMPDIR=/tmp/sns-reel-work','-e','NEXT_TELEMETRY_DISABLED=1']
+        for name, value in env.items():
+            env_args += ['-e', name+'='+value]
+        docker('create','--name',builder,'--network','bridge','--entrypoint','sh',*mounts,*env_args,image,'-c','exec sleep infinity')
+        try:
+            docker('start',builder)
+            docker('exec',builder,'sh','-c',CLEAN,'prepare',marker)
+            copied = stream(src,['exec','-i',builder,'tar','-xf','-','-C','/app'])
+            if copied != source_hash:
+                raise RuntimeError('Studio sources changed before the build. Run the updater again.')
+            read_layouts = (
+                "const fs=require('node:fs'); const files=process.argv.slice(1).filter(f=>fs.existsSync(f));"
+                "console.log(JSON.stringify(Object.fromEntries(files.map(f=>[f,fs.readFileSync(f,'utf8')]))));"
+            )
+            layouts = json.loads(docker('exec','-w',FRONT,builder,'node','-e',read_layouts,*FONT_LAYOUTS))
+            font_files = builder_font_files(layouts, fonts)
+            if font_files:
+                note('    Using bundled Plus Jakarta Sans for the legacy layouts.')
+            put(builder, FRONT, {**files, **font_files})
+            put(builder,'/tmp',{'reel-check.cjs':code})
+            docker('exec','-w',FRONT,builder,'pnpm','run','build',show=True)
+            if font_files:
+                put(builder, FRONT+'/.next', {'static/media/PlusJakartaSans-OFL.txt':fonts['src/fonts/OFL.txt']})
+            proof = helper(builder,'/tmp/reel-check.cjs','candidate')
+            # Keep Unix metadata and stream binary output directly to the host file.
+            with archive.open('xb') as out:
+                docker('exec',builder,'tar','--exclude=./cache','--exclude=./trace','--exclude=./diagnostics',
+                       '-cf','-','-C',FRONT+'/.next','.',stdout=out)
+            return proof
+        finally:
+            docker('rm','-f','-v',builder)
+
+
+def prepared_candidate(revision, image, state, src, source_hash, files, fonts, code):
+    root = Path(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()) / 'SNSStudio' / 'reel-builds'
+    root.mkdir(parents=True,exist_ok=True)
+    signature = digest(json.dumps([revision,image,state,source_hash],sort_keys=True).encode())
+    for receipt in root.glob(signature+'-*.json'):
+        archive = receipt.with_suffix('.tar')
+        try:
+            saved = json.loads(receipt.read_text(encoding='utf-8'))
+            if saved['sha256'] == hash_file(archive) and saved['proof']['build'] != state['build']:
+                note('2/4 Reusing the verified Windows build for the current Studio sources.')
+                return archive, saved['proof']
+        except (OSError, ValueError, KeyError):
+            continue
+    suffix = signature + '-' + secrets.token_hex(6)
+    archive = root / (suffix+'.tar')
+    try:
+        proof = build_candidate(image,state['env'],src,source_hash,files,fonts,code,archive)
+        if proof['build'] == state['build']:
+            raise RuntimeError('The rebuilt frontend has the same build identity')
+        saved = {'sha256':hash_file(archive),'proof':proof}
+        partial = root / (suffix+'.tmp')
+        partial.write_text(json.dumps(saved),encoding='utf-8')
+        partial.replace(archive.with_suffix('.json'))
+        return archive,proof
+    except BaseException:
+        archive.unlink(missing_ok=True)
+        raise
+
+
+def check_staging_space(archive, storage, files):
+    block = storage['block']
+    allocated = lambda n: ((n+block-1)//block)*block
+    runtime, entries = 0, 0
+    with tarfile.open(archive,mode='r:') as bundle:
+        for item in bundle:
+            path = PurePosixPath(item.name)
+            if path.is_absolute() or '..' in path.parts:
+                raise RuntimeError('The candidate contains an invalid path')
+            runtime += allocated(item.size) if item.isfile() else block
+            entries += 1
+    # One staged copy plus the installed files and their backups. The old build normally
+    # moves by rename; the copy fallback checks its actual footprint only when needed.
+    files_bytes = sum(allocated(len(contents)) + block for contents in files.values())
+    needed = runtime + 3 * files_bytes
+    free = storage['free']
+    note(f"3/4 New runtime {runtime/2**20:.1f} MiB; previous runtime {storage['oldBytes']/2**20:.1f} MiB; Docker has {free/2**20:.1f} MiB free.")
+    if needed > free:
+        raise RuntimeError(f'The runtime and editor files need {needed/2**20:.1f} MiB to stage; Docker has {free/2**20:.1f} MiB free. The previous build is active.')
+    if storage['inodes'] is not None and entries + 3*len(files) > storage['inodes']:
+        raise RuntimeError('Docker has too few free inodes to stage the verified frontend.')
+
+
 def rollout(app, port, revision, undo):
     identity = json.loads(docker('inspect','--format','{{json .Id}}',app))
     info = lambda key: docker('inspect','--format',key,identity).decode().strip()
@@ -275,8 +390,15 @@ def rollout(app, port, revision, undo):
         raise RuntimeError('The frontend is mounted from an external directory. Its owning source needs the patch.')
     tmp_script = '/tmp/sns-reel-front-' + HELPER_HASH[:16] + '.cjs'
     if undo:
-        if docker('exec',identity,'sha256sum',tmp_script).decode().split()[0] != HELPER_HASH:
-            raise RuntimeError('The installed recovery helper did not match its fingerprint')
+        for expected in (HELPER_HASH, PREVIOUS_HELPER_HASH):
+            tmp_script = '/tmp/sns-reel-front-' + expected[:16] + '.cjs'
+            found = docker('exec',identity,'sh','-c','if test -f "$1"; then sha256sum "$1"; fi','verify',tmp_script).split()
+            if found:
+                if found[0].decode() != expected:
+                    raise RuntimeError('The installed recovery helper did not match its fingerprint')
+                break
+        else:
+            raise RuntimeError('There is no installed recovery helper')
         release_id = undo if undo != 'latest' else helper(identity,tmp_script,'latest').get('id')
         if not release_id: raise RuntimeError('No release ID is recorded')
         result = helper(identity,tmp_script,'rollback',release_id)
@@ -297,40 +419,16 @@ def rollout(app, port, revision, undo):
             return
     files = build_files(identity,payload,old)
     release_id = secrets.token_hex(12)
-    builder = 'sns-reel-build-' + release_id
     staged = ROOT + '/' + release_id
-    note('2/4 Building the existing frontend with the reel changes. Your current Studio stays online.')
-    env_args = []
-    for k,v in state['env'].items(): env_args += ['-e',k+'='+v]
-    image = info('{{.Image}}')
-    # Custom frontend sources can have other remote build dependencies. The builder has
-    # outbound access on Docker's default bridge and no production mounts or published ports.
-    docker('create','--name',builder,'--network','bridge','--entrypoint','sh','-e','NEXT_TELEMETRY_DISABLED=1',*env_args,image,'-c','exec sleep infinity')
+    src = ['exec',identity,'sh','-c',SOURCE]
+    source_digest = stream(src)
+    archive,proof = prepared_candidate(revision,info('{{.Image}}'),state,src,source_digest,files,fonts,code)
     try:
-        docker('start',builder)
-        docker('exec',builder,'sh','-c',CLEAN)
-        src = ['exec',identity,'sh','-c',SOURCE]
-        source_digest = stream(src,['exec','-i',builder,'tar','-xf','-','-C','/app'])
-        read_layouts = (
-            "const fs=require('node:fs'); const files=process.argv.slice(1).filter(f=>fs.existsSync(f));"
-            "console.log(JSON.stringify(Object.fromEntries(files.map(f=>[f,fs.readFileSync(f,'utf8')]))));"
-        )
-        layouts = json.loads(docker('exec','-w',FRONT,builder,'node','-e',read_layouts,*FONT_LAYOUTS))
-        font_files = builder_font_files(layouts, fonts)
-        if font_files:
-            note('    Using bundled Plus Jakarta Sans for the legacy layouts.')
-        put(builder, FRONT, {**files, **font_files})
-        put(builder,'/tmp',{'reel-check.cjs':code})
-        docker('exec','-w',FRONT,builder,'pnpm','run','build',show=True)
-        if font_files:
-            put(builder, FRONT + '/.next', {'static/media/PlusJakartaSans-OFL.txt': fonts['src/fonts/OFL.txt']})
-        proof = helper(builder,'/tmp/reel-check.cjs','candidate')
-        if proof['build'] == state['build']: raise RuntimeError('The rebuilt frontend has the same build identity')
-        note('3/4 The candidate served both new client bundles. Staging the verified build.')
+        check_staging_space(archive,helper(identity,tmp_script,'storage'),files)
         docker('exec',identity,'mkdir','-p',staged+'/candidate',staged+'/new-files')
         put(identity,staged+'/new-files',files)
-        stream(['exec',builder,'tar','--exclude=./cache','--exclude=./trace','--exclude=./diagnostics','-cf','-','-C',FRONT+'/.next','.'],
-               ['exec','-i',identity,'tar','-xf','-','-C',staged+'/candidate'])
+        with archive.open('rb') as contents:
+            docker('exec','-i',identity,'tar','-xf','-','-C',staged+'/candidate',stdin=contents)
         m = {'state':'prepared','feature':RELEASE,'oldBuild':state['build'],'proof':proof,
              'files':{f:{'old':old[f],'new':digest(v)} for f,v in files.items()}}
         put(identity,staged,{'receipt.json':json.dumps(m).encode()})
@@ -343,12 +441,19 @@ def rollout(app, port, revision, undo):
         except Exception:
             helper(identity,tmp_script,'rollback',release_id)
             raise RuntimeError('The gateway did not serve the updated build. The previous frontend was restored.')
-        note(json.dumps({'status':'applied','release':release_id,'gateway_port':port,'verified_client_files':len(proof['chunks'])}))
+    except BaseException:
+        note(f'Verified build saved at {archive}. The same command can reuse it while the inputs match.')
+        raise
     finally:
-        subprocess.run([*DOCKER,'rm','-f','-v',builder],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         # Discard only this invocation's candidate if activation never began.
         clean = "const fs=require('fs'),d=process.argv[1],r=d+'/receipt.json'; if(!fs.existsSync(d+'/old-next')&&(!fs.existsSync(r)||JSON.parse(fs.readFileSync(r)).state==='prepared')) fs.rmSync(d,{recursive:true,force:true});"
         subprocess.run([*DOCKER,'exec',identity,'node','-e',clean,staged],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        archive.with_suffix('.json').unlink(missing_ok=True)
+        archive.unlink(missing_ok=True)
+    except OSError:
+        note(f'The local build archive remains at {archive}.')
+    note(json.dumps({'status':'applied','release':release_id,'gateway_port':port,'verified_client_files':len(proof['chunks'])}))
 
 
 if __name__ == '__main__':

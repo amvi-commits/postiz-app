@@ -128,6 +128,35 @@ function restart() {
   execFileSync('pm2', ['restart', 'frontend'], {stdio:['ignore','pipe','pipe'],timeout:45000});
 }
 
+function storage(buildDir = nextDir) {
+  const fsInfo = fs.statfsSync(buildDir);
+  const allocated = execFileSync('du', ['-s', '-B1', buildDir], {encoding:'utf8'});
+  return {
+    free: fsInfo.bavail * fsInfo.bsize,
+    block: fsInfo.bsize,
+    inodes: fsInfo.files ? fsInfo.ffree : null,
+    oldBytes: Number(allocated.split(/\s+/)[0]),
+  };
+}
+
+function savePreviousBuild(current, backup, oldBuild) {
+  try { fs.renameSync(current, backup); return; }
+  catch (err) { if (err.code !== 'EXDEV') throw err; }
+
+  // A lower-layer directory in OverlayFS can reject rename. Complete its
+  // rollback copy before removing anything from the currently served build.
+  const {oldBytes, free} = storage(current);
+  if (oldBytes > free) throw Error('The rollback copy needs ' + Math.ceil(oldBytes / 2**20) +
+    ' MiB; Docker has ' + Math.floor(free / 2**20) + ' MiB free.');
+  const copy = backup + '-copying';
+  try {
+    execFileSync('cp', ['-a', '--', current, copy]);
+    if (buildId(copy) !== oldBuild) throw Error('The rollback copy has a different build ID');
+    fs.renameSync(copy, backup);
+  } finally { fs.rmSync(copy, {recursive:true, force:true}); }
+  fs.rmSync(current, {recursive:true});
+}
+
 async function loginReady() {
   for (let end = Date.now() + 65000; Date.now() < end;) {
     try {
@@ -144,19 +173,31 @@ async function restore(dir, m) {
   const backup = path.join(dir, 'old-next');
   if (!fs.existsSync(backup) || buildId(backup) !== m.oldBuild) throw Error('Previous build is unavailable');
   const removed = path.join(dir, 'removed-next-' + Date.now());
-  if (fs.existsSync(nextDir)) fs.renameSync(nextDir, removed);
+  if (fs.existsSync(nextDir)) {
+    try { fs.renameSync(nextDir, removed); }
+    catch (err) {
+      if (err.code !== 'EXDEV' || m.state !== 'switching') throw err;
+      fs.rmSync(nextDir, {recursive:true});
+    }
+  }
   fs.renameSync(backup, nextDir);
   restoreFiles(dir, m);
   restart();
   await loginReady();
   m.state = 'rolled-back';
   jsonFile(path.join(dir, 'receipt.json'), m);
-  if (fs.existsSync(removed) && buildId(removed) === m.proof.build) fs.rmSync(removed, {recursive:true});
+  if (fs.existsSync(removed)) fs.rmSync(removed, {recursive:true});
 }
 
 async function activate(dir, m) {
   frontendProcess();
   if (m.state !== 'prepared' || buildId(nextDir) !== m.oldBuild || buildId(path.join(dir,'candidate')) !== m.proof.build) throw Error('The active or staged build changed');
+  for (const chunk of m.proof.chunks) {
+    if (!chunk.path.startsWith('/_next/static/') || chunk.path.includes('..') ||
+        fileHash(path.join(dir, 'candidate', chunk.path.slice('/_next/'.length))) !== chunk.sha256) {
+      throw Error('The staged client file differs from the verified build');
+    }
+  }
   matchFiles(m, 'old');
   const oldMarkers = chunkProof(nextDir).markers;
   const missing = oldMarkers.filter(tag => !m.proof.markers.includes(tag));
@@ -171,8 +212,8 @@ async function activate(dir, m) {
   catch { execFileSync('cp',['-an',...staticDirs]); }
   m.state = 'switching';
   jsonFile(path.join(dir,'receipt.json'), m);
-  fs.renameSync(nextDir, path.join(dir,'old-next'));
   try {
+    savePreviousBuild(nextDir, path.join(dir,'old-next'), m.oldBuild);
     fs.renameSync(path.join(dir,'candidate'), nextDir);
     for (const [file,v] of Object.entries(m.files)) if (v.old !== v.new) installFile(path.join(dir,'new-files',file), path.join(front,file));
     matchFiles(m, 'new');
@@ -183,6 +224,11 @@ async function activate(dir, m) {
     jsonFile(path.join(dir,'receipt.json'), m);
     jsonFile(path.join(releases,'latest.json'), {id:path.basename(dir)});
   } catch (err) {
+    if (!fs.existsSync(path.join(dir,'old-next'))) {
+      m.state = 'prepared';
+      jsonFile(path.join(dir,'receipt.json'), m);
+      throw err;
+    }
     await restore(dir, m);
     throw Error('Previous frontend restored. ' + err.message);
   }
@@ -203,6 +249,7 @@ function cutoverLock() {
 async function main(action, arg) {
   if (action === 'candidate') return checkCandidate(4399);
   if (action === 'inspect') return inspect(JSON.parse(fs.readFileSync(0,'utf8')));
+  if (action === 'storage') return storage();
   const current = path.join(releases,'latest.json');
   if (action === 'latest') return fs.existsSync(current) ? read(current) : {};
   if (!/^[a-f0-9]{24}$/.test(arg)) throw Error('Invalid release ID');
@@ -219,12 +266,13 @@ async function main(action, arg) {
         if (buildId(nextDir) !== m.proof.build) throw Error('A different frontend build is active');
         matchFiles(m,'new');
       } else if (m.state === 'switching') {
-        if (fs.existsSync(nextDir) && buildId(nextDir) === m.oldBuild && !fs.existsSync(path.join(dir,'old-next'))) {
+        const currentId = fs.existsSync(path.join(nextDir,'BUILD_ID')) ? buildId(nextDir) : null;
+        if (currentId === m.oldBuild && !fs.existsSync(path.join(dir,'old-next'))) {
           matchFiles(m,'old');
           m.state = 'rolled-back'; jsonFile(receipt,m);
           return {state:m.state};
         }
-        if (fs.existsSync(nextDir) && buildId(nextDir) !== m.proof.build) throw Error('A different frontend build is active');
+        if (currentId && currentId !== m.proof.build && currentId !== m.oldBuild) throw Error('A different frontend build is active');
       } else throw Error('No activation to restore');
       await restore(dir,m);
     } else throw Error('Unknown operation');
@@ -232,4 +280,4 @@ async function main(action, arg) {
   } finally { releaseLock(); }
 }
 if (require.main === module) main(process.argv[2],process.argv[3]).then(value=>console.log(JSON.stringify(value))).catch(err=>{console.error(err.message);process.exitCode=1;});
-module.exports = {fingerprint, chunkProof, serveProof, activate, restore};
+module.exports = {fingerprint, chunkProof, serveProof, activate, restore, savePreviousBuild};
